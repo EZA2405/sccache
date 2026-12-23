@@ -569,24 +569,88 @@ impl TcCache {
         self.inner.contains_key(make_lru_key_path(&tc.archive_id))
     }
 
+    fn staging_file(&self) -> io::Result<tempfile::NamedTempFile> {
+        tempfile::Builder::new()
+            .prefix(TEMPFILE_PREFIX)
+            .tempfile_in(self.inner.path())
+    }
+
+    /// Keep the cache available to other jobs while the client uploads.
+    pub async fn insert_stream(
+        cache: std::sync::Arc<std::sync::Mutex<Self>>,
+        tc: Toolchain,
+        mut reader: super::ToolchainReader<'_>,
+    ) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let staging = tokio::task::spawn_blocking({
+            let cache = cache.clone();
+            let tc = tc.clone();
+            move || {
+                let cache = cache.lock().expect("cache lock poisoned");
+                if cache.contains_toolchain(&tc) {
+                    return Ok(None);
+                }
+                cache
+                    .staging_file()
+                    .map(|file| Some((file, cache.inner.capacity())))
+            }
+        })
+        .await??;
+        let Some((tmp, mut remaining)) = staging else {
+            return Ok(());
+        };
+        let (file, path) = tmp.into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        let mut digest = Digest::new();
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(n as u64)
+                .ok_or_else(|| anyhow!("toolchain exceeds cache capacity"))?;
+            digest.update(&buf[..n]);
+            file.write_all(&buf[..n]).await?;
+        }
+        file.flush().await?;
+        drop(file);
+        tokio::task::spawn_blocking(move || {
+            let mut cache = cache.lock().expect("cache lock poisoned");
+            cache.publish(&tc, path, digest.finish())
+        })
+        .await?
+    }
+
     pub fn insert_with<F: FnOnce(fs::File) -> io::Result<()>>(
         &mut self,
         tc: &Toolchain,
         with: F,
     ) -> Result<()> {
-        // Only a file whose digest matches goes under the archive id: otherwise later jobs
-        // for that id would be told it is cached and run another client's upload.
-        let tmp = tempfile::Builder::new()
-            .prefix(TEMPFILE_PREFIX)
-            .tempfile_in(self.inner.path())?
-            .into_temp_path();
+        let tmp = self.staging_file()?.into_temp_path();
         with(fs::File::create(&*tmp)?)?;
         let verified_archive_id = file_key(fs::File::open(&*tmp)?)?;
+        self.publish(tc, tmp, verified_archive_id)
+    }
+
+    fn publish(
+        &mut self,
+        tc: &Toolchain,
+        tmp: tempfile::TempPath,
+        verified_archive_id: String,
+    ) -> Result<()> {
+        // Only a file whose digest matches goes under the archive id: otherwise later jobs
+        // for that id would be told it is cached and run another client's upload.
         if verified_archive_id != tc.archive_id {
             return Err(anyhow!("written file does not match expected hash key"));
         }
-        self.inner
-            .insert_file(make_lru_key_path(&tc.archive_id), &*tmp)?;
+        // Another job may have finished uploading the same archive first.
+        if !self.contains_toolchain(tc) {
+            self.inner
+                .insert_file(make_lru_key_path(&tc.archive_id), &*tmp)?;
+        }
         Ok(())
     }
 
