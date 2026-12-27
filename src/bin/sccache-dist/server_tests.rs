@@ -67,20 +67,55 @@ where
     (cache_dir, server)
 }
 
+fn cache_files(dir: &tempfile::TempDir) -> std::collections::BTreeSet<std::ffi::OsString> {
+    dir.path()
+        .join("tc")
+        .read_dir()
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn oversized_toolchain_upload_discards_staged_archive() {
+    use nix::fcntl::{FallocateFlags, fallocate};
+    use std::io::Seek;
+
+    const SIZE: u64 = 100 * 1024 * 1024;
+    let mut archive = tempfile::tempfile().unwrap();
+    fallocate(&archive, FallocateFlags::empty(), 0, SIZE as libc::off_t).unwrap();
+    let tc = Toolchain {
+        archive_id: sccache::util::Digest::reader_sync(&mut archive).unwrap(),
+    };
+    archive.rewind().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let builder = TestBuilder(Mutex::new(Some(|_: InputsReader| -> Result<BuildResult> {
+        unreachable!()
+    })));
+    let server = Server::new(Box::new(builder), dir.path(), SIZE - 1).unwrap();
+    server.handle_assign_job(JOB_ID, tc).await.unwrap();
+    let before = cache_files(&dir);
+    let requester = TestRequester::default();
+    let reader = ToolchainReader::new(tokio::fs::File::from_std(archive));
+    let result = server
+        .handle_submit_toolchain(&requester, JOB_ID, reader)
+        .await
+        .unwrap();
+
+    assert!(matches!(result, SubmitToolchainResult::CannotCache));
+    assert!(server.cache.lock().unwrap().is_empty());
+    assert!(requester.0.lock().unwrap().is_empty());
+    assert_eq!(cache_files(&dir), before);
+}
+
 /// Disconnecting mid-upload must remove the staging file and leave the job pending.
 #[tokio::test]
 async fn cancelled_upload_discards_partial_archive() {
     use tokio::io::AsyncWriteExt;
     let (dir, server) = assigned_server(|_| unreachable!()).await;
-    let cache_files = || {
-        dir.path()
-            .join("tc")
-            .read_dir()
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    let before = cache_files();
+    let before = cache_files(&dir);
     let requester = TestRequester::default();
     let (mut writer, reader) = tokio::io::duplex(1);
     let upload = server.handle_submit_toolchain(&requester, JOB_ID, ToolchainReader::new(reader));
@@ -92,7 +127,7 @@ async fn cancelled_upload_discards_partial_archive() {
     }
     assert!(server.cache.lock().unwrap().is_empty());
     assert!(requester.0.lock().unwrap().is_empty());
-    assert_eq!(cache_files(), before);
+    assert_eq!(cache_files(&dir), before);
 }
 
 /// A stalled or invalid upload must neither monopolize the cache nor advertise a ready job.
