@@ -366,8 +366,7 @@ pub struct Scheduler {
 
 struct ServerDetails {
     jobs_assigned: HashSet<JobId>,
-    // Jobs assigned that haven't seen a state change. Can only be pending
-    // or ready.
+    // When each unclaimed job entered its current state (pending or ready).
     jobs_unclaimed: HashMap<JobId, Instant>,
     last_seen: Instant,
     last_error: Option<Instant>,
@@ -746,7 +745,12 @@ impl SchedulerIncoming for Scheduler {
             }
 
             match (job_detail.state, job_state) {
-                (JobState::Pending, JobState::Ready) => entry.get_mut().state = job_state,
+                (JobState::Pending, JobState::Ready) => {
+                    if let Some(details) = server_details {
+                        details.jobs_unclaimed.insert(job_id, now);
+                    }
+                    entry.get_mut().state = job_state;
+                }
                 (JobState::Ready, JobState::Started) => {
                     if let Some(details) = server_details {
                         details.jobs_unclaimed.remove(&job_id);
@@ -1047,6 +1051,50 @@ mod scheduler_tests {
         fn verify_token(&self, _job_id: JobId, _token: &str) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn job_starts_after_slow_toolchain_upload_and_heartbeat() {
+        let scheduler = Scheduler::new();
+        let server_id: ServerId = "127.0.0.1:0".parse().unwrap();
+        let server_nonce = ServerNonce::new();
+        let heartbeat = || {
+            scheduler
+                .handle_heartbeat_server(
+                    server_id,
+                    server_nonce.clone(),
+                    1,
+                    Box::new(TestJobAuthorizer),
+                )
+                .unwrap()
+        };
+        assert!(heartbeat().is_new);
+
+        let job_id = scheduler.next_job_id();
+        let assigned_at = Instant::now()
+            .checked_sub(UNCLAIMED_READY_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
+        scheduler.jobs.lock().unwrap().insert(
+            job_id,
+            JobDetail {
+                server_id,
+                state: JobState::Pending,
+            },
+        );
+        {
+            let mut servers = scheduler.servers.lock().unwrap();
+            let details = servers.get_mut(&server_id).unwrap();
+            details.jobs_assigned.insert(job_id);
+            details.jobs_unclaimed.insert(job_id, assigned_at);
+        }
+
+        scheduler
+            .handle_update_job_state(job_id, server_id, JobState::Ready)
+            .unwrap();
+        assert!(!heartbeat().is_new);
+        scheduler
+            .handle_update_job_state(job_id, server_id, JobState::Started)
+            .unwrap();
     }
 
     struct ReapDuringAssign<'a> {
