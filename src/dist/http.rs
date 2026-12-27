@@ -1246,7 +1246,7 @@ mod server {
 
                     async fn handle_run_job(
                         &self,
-                        _: &dyn ServerOutgoing,
+                        requester: &dyn ServerOutgoing,
                         job_id: JobId,
                         command: CompileCommand,
                         outputs: Vec<String>,
@@ -1255,7 +1255,9 @@ mod server {
                         assert_eq!(job_id, JobId(1));
                         assert_eq!(command.executable, "cc");
                         assert!(outputs.is_empty());
-                        self.0.notify_one();
+                        requester
+                            .do_update_job_state(job_id, dist::JobState::Started)
+                            .await?;
                         tokio::task::spawn_blocking(move || {
                             use std::io::Read;
                             let mut bytes = Vec::new();
@@ -1264,6 +1266,9 @@ mod server {
                         })
                         .await
                         .unwrap();
+                        requester
+                            .do_update_job_state(job_id, dist::JobState::Complete)
+                            .await?;
                         Ok(RunJobResult::JobNotFound)
                     }
                 }
@@ -1301,37 +1306,67 @@ mod server {
                     assert_eq!(response.unwrap().status(), StatusCode::OK);
                 }
 
-                /// The blocking builder must own the decompressor after HTTP dispatch.
+                struct JobUpdates(tokio::sync::mpsc::UnboundedSender<dist::JobState>);
+
+                #[async_trait]
+                impl ServerOutgoing for JobUpdates {
+                    async fn do_update_job_state(
+                        &self,
+                        job_id: JobId,
+                        state: dist::JobState,
+                    ) -> anyhow::Result<UpdateJobStateResult> {
+                        assert_eq!(job_id, JobId(1));
+                        self.0.send(state).unwrap();
+                        Ok(UpdateJobStateResult::Success)
+                    }
+                }
+
                 #[tokio::test]
                 async fn test_run_job_inputs_are_owned_and_decoded() {
+                    streamed_build(false).await;
+                }
+
+                #[tokio::test]
+                async fn disconnected_request_still_completes_started_job() {
+                    streamed_build(true).await;
+                }
+
+                async fn streamed_build(disconnect: bool) {
                     use std::io::Write;
                     let mut compressor =
                         flate2::write::ZlibEncoder::new(run_body(), flate2::Compression::fast());
                     compressor.write_all(b"compile inputs").unwrap();
                     let body = compressor.finish().unwrap();
                     use tokio::io::AsyncWriteExt;
-                    let handler = Arc::new(ReadingServer::default());
+                    let (updates, mut states) = tokio::sync::mpsc::unbounded_channel();
                     let (mut writer, reader) = tokio::io::duplex(16);
-                    let run = handlers::run_job(
+                    let mut request = tokio::spawn(handlers::run_job(
                         JobId(1),
-                        handler.clone(),
-                        Arc::new(UnusedRequester),
+                        Arc::new(ReadingServer::default()),
+                        Arc::new(JobUpdates(updates)),
                         Box::pin(reader),
-                    );
-                    let send = async {
+                    ));
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
                         let (header, inputs) = body.split_at(run_body().len());
                         writer.write_all(header).await.unwrap();
-                        handler.0.notified().await;
+                        assert_eq!(states.recv().await, Some(dist::JobState::Started));
+                        if disconnect {
+                            request.abort();
+                            assert!((&mut request).await.is_err_and(|e| e.is_cancelled()));
+                        }
                         writer.write_all(inputs).await.unwrap();
                         writer.shutdown().await.unwrap();
-                    };
-                    let (result, ()) =
-                        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                            tokio::join!(run, send)
-                        })
-                        .await
-                        .unwrap();
-                    assert!(matches!(result.unwrap(), RunJobResult::JobNotFound));
+                        assert_eq!(states.recv().await, Some(dist::JobState::Complete));
+                        assert_eq!(states.recv().await, None);
+                        if !disconnect {
+                            assert!(matches!(
+                                request.await.unwrap().unwrap(),
+                                RunJobResult::JobNotFound
+                            ));
+                        }
+                    })
+                    .await
+                    .unwrap();
                 }
 
                 /// A declared header must fit the metadata limit and arrive in full.
@@ -1593,12 +1628,16 @@ mod server {
                     tokio_util::io::SyncIoBridge::new(body),
                 ));
 
-                let res = handler
-                    .handle_run_job(requester.as_ref(), job_id, command, outputs, inputs_rdr)
-                    .await
-                    .map_err(Error::Internal)?;
-
-                Ok(res)
+                // A disconnected client must not cancel the scheduler's Complete update.
+                tokio::spawn(async move {
+                    handler
+                        .handle_run_job(requester.as_ref(), job_id, command, outputs, inputs_rdr)
+                        .await
+                })
+                .await
+                .context("job handler task failed")
+                .map_err(Error::Internal)?
+                .map_err(|err| Error::Internal(err).into())
             }
         }
     }
